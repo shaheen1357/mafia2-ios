@@ -1,0 +1,153 @@
+# Builds the sideloadable IPA on a macOS runner and uploads it as an artifact.
+# No game files are involved: without generated code (apple/prepare-game.sh) the app
+# links recomp_stub_table.c and says at start that the recompiled game code is missing.
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner image
+        default: macos-15
+        type: choice
+        options: [macos-15, macos-26, macos-latest]
+      rebuild_deps:
+        description: Ignore the dependency cache and rebuild SDL2/DXVK/MoltenVK/FFmpeg
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo "cores: $(sysctl -n hw.ncpu)"
+
+      # SDL2, DXVK d3d9, MoltenVK, glslang and the meson/ninja venv all land in
+      # ~/mafia2-re-data, which is where the Makefile and Config.xcconfig look for them.
+      - name: Cache dependencies
+        id: deps-cache
+        if: ${{ !inputs.rebuild_deps }}
+        uses: actions/cache@v4
+        with:
+          path: ~/mafia2-re-data
+          key: m2deps-${{ inputs.runner || 'macos-15' }}-${{ hashFiles('apple/build-deps.sh', 'apple/build-ffmpeg.sh', 'apple/patches/*.patch') }}
+
+      - name: Build SDL2 / DXVK / MoltenVK
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: sh apple/build-deps.sh ios
+
+      # build-ffmpeg.sh expects the sources already present; Config.xcconfig links
+      # libavformat/libavcodec/libavutil unconditionally, so this is not optional.
+      - name: Build FFmpeg (Bink only)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          SRC="$HOME/mafia2-re-data/src/ffmpeg"
+          [ -d "$SRC" ] || git clone -q --depth 1 -b release/7.1 https://github.com/FFmpeg/FFmpeg.git "$SRC"
+          sh apple/build-ffmpeg.sh ios
+
+      - name: Dependency check
+        run: |
+          D="$HOME/mafia2-re-data"
+          for f in ios/lib/libSDL2.a ios/dxvk/src/d3d9/libdxvk_d3d9_static.a \
+                   ios/ffmpeg/lib/libavcodec.a \
+                   src/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a; do
+            if [ -e "$D/$f" ]; then printf '  ok    %s\n' "$f"
+            else printf '  MISSING %s\n' "$f"; miss=1; fi
+          done
+          [ -z "${miss:-}" ] || { echo "dependencies incomplete"; exit 1; }
+
+      # DXVK= points at the sources for its headers; the built archives are found
+      # through APPLE_DEPS (~/mafia2-re-data/ios/dxvk) on their own.
+      - name: Build native host
+        run: |
+          make -C src/native PLATFORM=ios \
+            DXVK="$HOME/mafia2-re-data/src/dxvk" \
+            -j"$(sysctl -n hw.ncpu)"
+          ls -la build/ios/libmafia2core.a build/ios/libmafia2game.a
+
+      # The project carries no xcshareddata, so xcodebuild -scheme would not resolve.
+      - name: Generate shared scheme
+        run: |
+          DIR=apple/ios/MafiaII.xcodeproj/xcshareddata/xcschemes
+          mkdir -p "$DIR"
+          cat > "$DIR/MafiaII.xcscheme" <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Scheme LastUpgradeVersion = "1600" version = "1.7">
+             <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">
+                <BuildActionEntries>
+                   <BuildActionEntry buildForTesting = "YES" buildForRunning = "YES" buildForProfiling = "YES" buildForArchiving = "YES" buildForAnalyzing = "YES">
+                      <BuildableReference
+                         BuildableIdentifier = "primary"
+                         BlueprintIdentifier = "A1000000000000000000T001"
+                         BuildableName = "MafiaII.app"
+                         BlueprintName = "MafiaII"
+                         ReferencedContainer = "container:MafiaII.xcodeproj">
+                      </BuildableReference>
+                   </BuildActionEntry>
+                </BuildActionEntries>
+             </BuildAction>
+             <LaunchAction buildConfiguration = "Release" selectedDebuggerIdentifier = "" selectedLauncherIdentifier = "Xcode.IDEFoundation.Launcher.PosixSpawn" launchStyle = "0" useCustomWorkingDirectory = "NO" ignoresPersistentStateOnLaunch = "NO" debugDocumentVersioning = "YES" debugServiceExtension = "internal" allowLocationSimulation = "YES">
+                <BuildableProductRunnable runnableDebuggingMode = "0">
+                   <BuildableReference
+                      BuildableIdentifier = "primary"
+                      BlueprintIdentifier = "A1000000000000000000T001"
+                      BuildableName = "MafiaII.app"
+                      BlueprintName = "MafiaII"
+                      ReferencedContainer = "container:MafiaII.xcodeproj">
+                   </BuildableReference>
+                </BuildableProductRunnable>
+             </LaunchAction>
+             <ArchiveAction buildConfiguration = "Release" revealArchiveInOrganizer = "YES">
+             </ArchiveAction>
+          </Scheme>
+          XML
+          xcodebuild -project apple/ios/MafiaII.xcodeproj -list
+
+      # Release build for iphoneos, ad-hoc signed with the app's entitlements.
+      # Your sideloading tool re-signs it and reads the entitlements it asks for.
+      - name: Package IPA
+        run: |
+          mkdir -p build
+          sh apple/make-ipa.sh
+
+      - name: Artifact details
+        run: |
+          ls -la build/MafiaII.ipa
+          shasum -a 256 build/MafiaII.ipa
+          unzip -l build/MafiaII.ipa | tail -5
+          codesign -d --entitlements :- build/ipa/Payload/MafiaII.app 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MafiaII-ipa-${{ github.sha }}
+          path: build/MafiaII.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.sha }}
+          path: |
+            build/xcode-ipa.log
+            ~/mafia2-re-data/src/ffmpeg-build-ios/configure.log
+            ~/mafia2-re-data/src/ffmpeg-build-ios/make.log
+          retention-days: 7
+          if-no-files-found: ignore
